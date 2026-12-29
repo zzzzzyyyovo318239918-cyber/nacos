@@ -334,6 +334,7 @@ jobs:
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
           const badResponses = [];
+          const failures = [];
           let stepRequests = [];
 
           function mockApiResponse(apiPath) {
@@ -825,22 +826,23 @@ jobs:
                     },
                     `${prefix} #/${route} Monaco editor + worker`
                   );
+                  await sleep(800);
+                  const perf = await getPerfResources(loginSession);
+                  const workers = [
+                    ...new Set(
+                      [
+                        ...perf.map((r) => r.name),
+                        ...stepRequests.map((r) => r.url),
+                      ].filter((u) => u.includes('.worker-'))
+                    ),
+                  ];
+                  assertNoSevereLogs(await getSevereLogs(loginSession), `${prefix} #/${route}`);
+                  console.log(`[OK] ${prefix} #/${route} (.monaco-editor mounted, workers=${JSON.stringify(workers)})`);
                 } catch (err) {
                   await dumpDiagnostics(loginSession, `${prefix} #/${route}`);
-                  throw err;
+                  console.error(`[FAIL] ${prefix} #/${route}: ${err.message}`);
+                  failures.push(`${prefix} #/${route}: ${err.message}`);
                 }
-                await sleep(800);
-                const perf = await getPerfResources(loginSession);
-                const workers = [
-                  ...new Set(
-                    [
-                      ...perf.map((r) => r.name),
-                      ...stepRequests.map((r) => r.url),
-                    ].filter((u) => u.includes('.worker-'))
-                  ),
-                ];
-                assertNoSevereLogs(await getSevereLogs(loginSession), `${prefix} #/${route}`);
-                console.log(`[OK] ${prefix} #/${route} (.monaco-editor mounted, workers=${JSON.stringify(workers)})`);
               }
 
               // Check 5: #/skill/demo-skill
@@ -856,19 +858,20 @@ jobs:
                     ),
                   `${prefix} #/skill/demo-skill GFM table`
                 );
+                await sleep(600);
+                const mdText = await exec(loginSession, `return document.querySelector('.app-markdown')?.innerText || '';`);
+                assert(!mdText.includes('name: demo-skill'), `${prefix} #/skill/demo-skill frontmatter leaked: ${mdText}`);
+                assert(!mdText.includes('---'), `${prefix} #/skill/demo-skill frontmatter fence leaked: ${mdText}`);
+                const skillDetailPerf = await getPerfResources(loginSession);
+                assert(hasResource(skillDetailPerf, stepRequests, 'react-markdown.js'), `${prefix} #/skill/demo-skill did not load react-markdown.js`);
+                assert(!hasResource(skillDetailPerf, stepRequests, 'esm.js'), `${prefix} #/skill/demo-skill unexpectedly loaded esm.js`);
+                assertNoSevereLogs(await getSevereLogs(loginSession), `${prefix} #/skill/demo-skill`);
+                console.log(`[OK] ${prefix} #/skill/demo-skill (react-markdown.js loaded, GFM table rendered, frontmatter hidden, esm.js skipped)`);
               } catch (err) {
                 await dumpDiagnostics(loginSession, `${prefix} #/skill/demo-skill`);
-                throw err;
+                console.error(`[FAIL] ${prefix} #/skill/demo-skill: ${err.message}`);
+                failures.push(`${prefix} #/skill/demo-skill: ${err.message}`);
               }
-              await sleep(600);
-              const mdText = await exec(loginSession, `return document.querySelector('.app-markdown')?.innerText || '';`);
-              assert(!mdText.includes('name: demo-skill'), `${prefix} #/skill/demo-skill frontmatter leaked: ${mdText}`);
-              assert(!mdText.includes('---'), `${prefix} #/skill/demo-skill frontmatter fence leaked: ${mdText}`);
-              const skillDetailPerf = await getPerfResources(loginSession);
-              assert(hasResource(skillDetailPerf, stepRequests, 'react-markdown.js'), `${prefix} #/skill/demo-skill did not load react-markdown.js`);
-              assert(!hasResource(skillDetailPerf, stepRequests, 'esm.js'), `${prefix} #/skill/demo-skill unexpectedly loaded esm.js`);
-              assertNoSevereLogs(await getSevereLogs(loginSession), `${prefix} #/skill/demo-skill`);
-              console.log(`[OK] ${prefix} #/skill/demo-skill (react-markdown.js loaded, GFM table rendered, frontmatter hidden, esm.js skipped)`);
 
               // Check 6: #/skill -> Create Skill -> .w-md-editor
               await navigateFresh('skill');
@@ -905,13 +908,14 @@ jobs:
                   },
                   `${prefix} #/skill Create Skill .w-md-editor + esm.js/esm.css`
                 );
+                await sleep(600);
+                assertNoSevereLogs(await getSevereLogs(loginSession), `${prefix} #/skill Create Skill`);
+                console.log(`[OK] ${prefix} #/skill Create Skill (.w-md-editor mounted, esm.js + esm.css loaded)`);
               } catch (err) {
                 await dumpDiagnostics(loginSession, `${prefix} #/skill Create Skill`);
-                throw err;
+                console.error(`[FAIL] ${prefix} #/skill Create Skill: ${err.message}`);
+                failures.push(`${prefix} #/skill Create Skill: ${err.message}`);
               }
-              await sleep(600);
-              assertNoSevereLogs(await getSevereLogs(loginSession), `${prefix} #/skill Create Skill`);
-              console.log(`[OK] ${prefix} #/skill Create Skill (.w-md-editor mounted, esm.js + esm.css loaded)`);
             } finally {
               await wd('DELETE', `/session/${loginSession}`).catch(() => {});
             }
@@ -931,6 +935,11 @@ jobs:
             assert(
               badResponses.length === 0,
               `Server saw HTTP >= 400 responses: ${JSON.stringify(badResponses)}`
+            );
+            console.log(`Server HTTP >= 400 count: ${badResponses.length}`);
+            assert(
+              failures.length === 0,
+              `Chrome 90 route failures (${failures.length}): ${JSON.stringify(failures)}`
             );
             console.log('\n[PASS] All Chrome 90 offline E2E checks passed with 0 HTTP >= 400 responses.');
           } finally {
