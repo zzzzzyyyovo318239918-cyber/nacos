@@ -1,0 +1,894 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: "Verify Nacos #16238 (Cloud)"
+
+on:
+  push:
+    branches: [ ci-verify/nacos-16238 ]
+  workflow_dispatch:
+
+permissions: read-all
+
+jobs:
+  frontend-node20-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: console-ui-next/package-lock.json
+
+      - name: Install dependencies and build console-ui-next
+        working-directory: console-ui-next
+        run: npm ci && npm run build
+
+      - name: Run focused Vitest tests
+        working-directory: console-ui-next
+        run: npx vitest --run src/components/__tests__/lazy-editors.test.tsx src/pages/promptDetail/__tests__/visibility-authorization-navigation.test.tsx
+
+      - name: Run ESLint on core and new files
+        working-directory: console-ui-next
+        run: npx eslint src/components/LazyMarkdown.tsx src/components/LazyMonaco.tsx src/components/__tests__/lazy-editors.test.tsx src/monaco-setup.ts src/main.tsx vite.config.ts
+
+      - name: Assert bundle dependency isolation and Object.hasOwn polyfill
+        run: |
+          node - <<'EOF'
+          const fs = require('fs');
+          const path = require('path');
+          const zlib = require('zlib');
+
+          function walkFiles(dir, base = dir) {
+            const out = [];
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                out.push(...walkFiles(full, base));
+              } else {
+                out.push(path.relative(base, full).replace(/\\/g, '/'));
+              }
+            }
+            return out.sort();
+          }
+
+          function assert(cond, msg) {
+            if (!cond) {
+              throw new Error(msg);
+            }
+          }
+
+          for (const target of ['console-ui-next/dist', 'console/src/main/resources/static/next']) {
+            assert(fs.existsSync(target), `${target} does not exist`);
+            const files = walkFiles(target);
+            const jsFiles = files.filter((f) => f.endsWith('.js'));
+            const htmlFiles = files.filter((f) => f.endsWith('.html'));
+            const workerFiles = jsFiles.filter((f) => f.includes('worker-'));
+
+            // 1. vendor-monaco.js may only be referenced by LazyMonaco.js and monaco-setup.js
+            const monacoReferrers = [];
+            for (const rel of [...jsFiles, ...htmlFiles]) {
+              if (rel === 'js/vendor-monaco.js') continue;
+              const content = fs.readFileSync(path.join(target, rel), 'utf8');
+              if (content.includes('vendor-monaco.js')) {
+                monacoReferrers.push(rel);
+              }
+            }
+            monacoReferrers.sort();
+            const expectedReferrers = ['js/LazyMonaco.js', 'js/monaco-setup.js'];
+            assert(
+              JSON.stringify(monacoReferrers) === JSON.stringify(expectedReferrers),
+              `${target}: expected vendor-monaco.js referrers ${JSON.stringify(expectedReferrers)}, got ${JSON.stringify(monacoReferrers)}`
+            );
+
+            // 2. agent-console-model.js imports ./oxc-runtime.js and not ./vendor-monaco.js
+            const acmPath = path.join(target, 'js/agent-console-model.js');
+            assert(fs.existsSync(acmPath), `${target}: missing js/agent-console-model.js`);
+            const acmContent = fs.readFileSync(acmPath, 'utf8');
+            assert(
+              /from\s*["']\.\/oxc-runtime\.js["']/.test(acmContent),
+              `${target}: agent-console-model.js does not import ./oxc-runtime.js`
+            );
+            assert(
+              !acmContent.includes('./vendor-monaco.js'),
+              `${target}: agent-console-model.js must not reference ./vendor-monaco.js`
+            );
+
+            // 3. index.html does not preload Monaco / Markdown / oxc-runtime and only links css/main.css
+            const indexPath = path.join(target, 'index.html');
+            assert(fs.existsSync(indexPath), `${target}: missing index.html`);
+            const indexHtml = fs.readFileSync(indexPath, 'utf8');
+            for (const forbidden of [
+              'vendor-monaco',
+              'vendor-markdown',
+              'LazyMonaco',
+              'LazyMarkdown',
+              'monaco-setup',
+              'react-markdown',
+              'esm.js',
+              'oxc-runtime',
+            ]) {
+              assert(
+                !indexHtml.includes(forbidden),
+                `${target}: index.html unexpectedly references ${forbidden}`
+              );
+            }
+            const stylesheetHrefs = [];
+            for (const match of indexHtml.matchAll(/<link\b[^>]*>/gi)) {
+              const tag = match[0];
+              if (/\brel\s*=\s*["']stylesheet["']/i.test(tag)) {
+                const hrefMatch = tag.match(/\bhref\s*=\s*["']([^"']+)["']/i);
+                assert(hrefMatch, `${target}: stylesheet link missing href: ${tag}`);
+                stylesheetHrefs.push(hrefMatch[1].replace(/^\.\//, ''));
+              }
+            }
+            assert(
+              JSON.stringify(stylesheetHrefs) === JSON.stringify(['css/main.css']),
+              `${target}: expected stylesheets ["css/main.css"], got ${JSON.stringify(stylesheetHrefs)}`
+            );
+
+            // 4. Every JS file (including workers) contains Object.hasOwn polyfill
+            const missingPolyfill = [];
+            for (const rel of jsFiles) {
+              const content = fs.readFileSync(path.join(target, rel), 'utf8');
+              if (!content.includes('Object.hasOwn')) {
+                missingPolyfill.push(rel);
+              }
+            }
+            assert(
+              missingPolyfill.length === 0,
+              `${target}: JS files missing Object.hasOwn: ${JSON.stringify(missingPolyfill)}`
+            );
+
+            const oxcPath = path.join(target, 'js/oxc-runtime.js');
+            const oxcBuf = fs.readFileSync(oxcPath);
+            console.log(
+              `[OK] ${target}: jsFiles=${jsFiles.length}, workers=${workerFiles.length}, ` +
+              `vendorMonacoReferrers=${JSON.stringify(monacoReferrers)}, ` +
+              `stylesheets=${JSON.stringify(stylesheetHrefs)}, ` +
+              `oxcRuntimeRaw=${oxcBuf.length}B, oxcRuntimeGzip=${zlib.gzipSync(oxcBuf).length}B, ` +
+              `missingPolyfill=0`
+            );
+          }
+          EOF
+
+      - name: Upload dist-16238 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-16238
+          path: console-ui-next/dist
+          if-no-files-found: error
+
+  maven-jdk17-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17 (Zulu)
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'zulu'
+          cache: 'maven'
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: console-ui-next/package-lock.json
+
+      - name: Run Maven PR checklist basic checks
+        run: mvn -B -T 1C clean compile apache-rat:check checkstyle:check spotbugs:check spotless:check -DskipTests -Dorg.slf4j.simpleLogger.log.org.apache.maven.cli.transfer.Slf4jMavenTransferListener=warn
+
+      - name: Build console-ui-next into static/next
+        working-directory: console-ui-next
+        run: npm ci && npm run build
+
+      - name: Test and package console module
+        run: mvn -B -pl console -am test package -Drat.skip=true -Dspotbugs.skip=true -Dorg.slf4j.simpleLogger.log.org.apache.maven.cli.transfer.Slf4jMavenTransferListener=warn
+
+      - name: Verify packaged nacos-console jar static/next contents
+        run: |
+          python3 - <<'EOF'
+          import glob
+          import os
+          import re
+          import zipfile
+
+          candidates = [
+              p for p in sorted(glob.glob('console/target/nacos-console-*.jar'))
+              if not p.endswith(('-sources.jar', '-javadoc.jar', '-tests.jar'))
+          ]
+          assert candidates, f"No nacos-console-*.jar found in console/target: {os.listdir('console/target')}"
+          jar_path = candidates[0]
+          print(f"Inspecting JAR: {jar_path} (all candidates: {candidates})")
+
+          with zipfile.ZipFile(jar_path, 'r') as zf:
+              names = set(zf.namelist())
+              prefix = None
+              for candidate_prefix in ('BOOT-INF/classes/static/next/', 'static/next/'):
+                  if f"{candidate_prefix}index.html" in names:
+                      prefix = candidate_prefix
+                      break
+              assert prefix is not None, (
+                  "Neither BOOT-INF/classes/static/next/index.html nor static/next/index.html found in JAR"
+              )
+
+              index_html = zf.read(f"{prefix}index.html").decode('utf-8')
+              print(f"Matched prefix: {prefix}")
+              print(f"index.html:\n{index_html}")
+
+              assert 'vendor-monaco.js' not in index_html, "index.html references vendor-monaco.js"
+              assert 'vendor-markdown.js' not in index_html, "index.html references vendor-markdown.js"
+
+              for required in ('js/LazyMonaco.js', 'js/oxc-runtime.js', 'js/vendor-monaco.js', 'js/agent-console-model.js'):
+                  full = f"{prefix}{required}"
+                  assert full in names, f"Missing required JAR entry: {full}"
+
+              acm_js = zf.read(f"{prefix}js/agent-console-model.js").decode('utf-8')
+              assert re.search(r'from\s*["\']\./oxc-runtime\.js["\']', acm_js), (
+                  "agent-console-model.js in JAR does not import ./oxc-runtime.js"
+              )
+              assert './vendor-monaco.js' not in acm_js, (
+                  "agent-console-model.js in JAR unexpectedly references ./vendor-monaco.js"
+              )
+
+              print(f"[OK] JAR verified: {jar_path} ({prefix})")
+              print(f"agent-console-model.js head: {acm_js[:200]!r}")
+          EOF
+
+  chrome90-real-browser:
+    needs: frontend-node20-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download dist-16238 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-16238
+          path: dist-16238
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Start Selenium Chrome 90 container
+        run: |
+          docker run -d --name chrome90 --shm-size=2g --network=host selenium/standalone-chrome:90.0
+          READY=0
+          for i in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:4444/wd/hub/status | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); process.exit(d && d.value && d.value.ready ? 0 : 1)"; then
+              echo "Selenium Chrome 90 is ready (attempt $i)"
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "Selenium Chrome 90 did not become ready in time"
+            exit 1
+          fi
+
+      - name: Run offline Chrome 90 E2E verification on / and /custom-ctx/next/
+        run: |
+          cat <<'EOF' > verify-chrome90.mjs
+          import fs from 'node:fs';
+          import http from 'node:http';
+          import path from 'node:path';
+          import zlib from 'node:zlib';
+
+          const DIST_DIR = path.resolve(process.argv[2] || 'dist-16238');
+          const WD_BASE = 'http://127.0.0.1:4444/wd/hub';
+          const TRANSPARENT_PNG = Buffer.from(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+            'base64'
+          );
+
+          const MIME_TYPES = {
+            '.html': 'text/html; charset=utf-8',
+            '.js': 'application/javascript; charset=utf-8',
+            '.mjs': 'application/javascript; charset=utf-8',
+            '.css': 'text/css; charset=utf-8',
+            '.json': 'application/json; charset=utf-8',
+            '.svg': 'image/svg+xml',
+            '.png': 'image/png',
+            '.jpg': 'image/jpeg',
+            '.jpeg': 'image/jpeg',
+            '.ico': 'image/x-icon',
+            '.woff': 'font/woff',
+            '.woff2': 'font/woff2',
+            '.ttf': 'font/ttf',
+            '.wasm': 'application/wasm',
+          };
+
+          const COMPRESSIBLE = new Set(['.html', '.js', '.mjs', '.css', '.json', '.svg']);
+
+          function assert(cond, msg) {
+            if (!cond) {
+              throw new Error(`ASSERTION FAILED: ${msg}`);
+            }
+          }
+
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+          const badResponses = [];
+          let stepRequests = [];
+
+          function mockApiResponse(apiPath) {
+            if (apiPath === '/v3/console/server/state') {
+              return {
+                version: '3.3.1',
+                standalone_mode: 'standalone',
+                function_mode: '',
+                login_page_enabled: 'true',
+                auth_enabled: 'true',
+                console_ui_enabled: 'true',
+                startup_mode: 'standalone',
+                config_retention_days: '30',
+                auth_admin_request: 'false',
+                auth_system_type: 'nacos',
+                copilot_enabled: 'false',
+                ai_enabled: 'true',
+              };
+            }
+            if (apiPath === '/v3/console/server/announcement' || apiPath === '/v3/console/server/guide') {
+              return { code: 0, message: 'success', data: '' };
+            }
+            if (apiPath === '/v3/console/core/namespace/list') {
+              return {
+                code: 0,
+                message: 'success',
+                data: [
+                  {
+                    namespace: 'public',
+                    namespaceShowName: 'public',
+                    namespaceDesc: '',
+                    quota: 200,
+                    configCount: 0,
+                    type: 0,
+                  },
+                ],
+              };
+            }
+            if (apiPath === '/v3/console/ai/agents/list' || apiPath === '/v3/console/ai/agentspecs/list') {
+              return {
+                code: 0,
+                message: 'success',
+                data: {
+                  totalCount: 0,
+                  pageNumber: 1,
+                  pagesAvailable: 0,
+                  pageItems: [],
+                },
+              };
+            }
+            if (apiPath === '/v3/console/ai/skills/list') {
+              return {
+                code: 0,
+                message: 'success',
+                data: {
+                  totalCount: 1,
+                  pageItems: [
+                    {
+                      namespaceId: 'public',
+                      name: 'demo-skill',
+                      description: 'Demo skill for Chrome 90 verification',
+                      owner: 'nacos',
+                      enable: true,
+                      scope: 'PUBLIC',
+                      bizTags: '[]',
+                      from: 'local',
+                      labels: { latest: 'v1' },
+                      editingVersion: null,
+                      reviewingVersion: null,
+                      onlineCnt: 1,
+                      updateTime: 1700000000000,
+                      downloadCount: 1,
+                      writable: true,
+                    },
+                  ],
+                },
+              };
+            }
+            if (apiPath === '/v3/console/ai/skills') {
+              return {
+                code: 0,
+                message: 'success',
+                data: {
+                  owner: 'nacos',
+                  enable: true,
+                  scope: 'PUBLIC',
+                  bizTags: '[]',
+                  from: 'local',
+                  editingVersion: null,
+                  reviewingVersion: null,
+                  labels: { latest: 'v1' },
+                  onlineCnt: 1,
+                  updateTime: 1700000000000,
+                  downloadCount: 1,
+                  writable: true,
+                  versions: [
+                    {
+                      version: 'v1',
+                      status: 'online',
+                      author: 'nacos',
+                      commitMsg: 'init',
+                      createTime: 1700000000000,
+                      updateTime: 1700000000000,
+                      publishPipelineInfo: null,
+                      downloadCount: 1,
+                    },
+                  ],
+                },
+              };
+            }
+            if (apiPath === '/v3/console/ai/skills/version') {
+              return {
+                code: 0,
+                message: 'success',
+                data: {
+                  namespaceId: 'public',
+                  name: 'demo-skill',
+                  description: 'Demo skill for Chrome 90 verification',
+                  skillMd: [
+                    '---',
+                    'name: demo-skill',
+                    'description: Demo skill for Chrome 90 verification',
+                    '---',
+                    '',
+                    '# Demo Skill',
+                    '',
+                    '| ColumnA | ColumnB |',
+                    '| --- | --- |',
+                    '| alpha | beta |',
+                    '',
+                  ].join('\n'),
+                  resource: {},
+                },
+              };
+            }
+            return null;
+          }
+
+          function sendResponse(req, res, status, contentType, bodyBuf, ext) {
+            const headers = {
+              'Content-Type': contentType,
+              'Cache-Control': 'no-store',
+            };
+            let payload = bodyBuf;
+            const acceptsGzip = (req.headers['accept-encoding'] || '').includes('gzip');
+            if (acceptsGzip && ext && COMPRESSIBLE.has(ext)) {
+              payload = zlib.gzipSync(bodyBuf);
+              headers['Content-Encoding'] = 'gzip';
+              headers['Vary'] = 'Accept-Encoding';
+            }
+            headers['Content-Length'] = payload.length;
+            res.writeHead(status, headers);
+            res.end(payload);
+            stepRequests.push({
+              method: req.method,
+              url: req.url,
+              status,
+              rawBytes: bodyBuf.length,
+              wireBytes: payload.length,
+            });
+            if (status >= 400) {
+              badResponses.push({ method: req.method, url: req.url, status });
+              console.error(`[HTTP ${status}] ${req.method} ${req.url}`);
+            }
+          }
+
+          const server = http.createServer((req, res) => {
+            const parsed = new URL(req.url, 'http://127.0.0.1');
+            const pathname = parsed.pathname;
+
+            if (pathname === '/favicon.ico') {
+              res.writeHead(204);
+              res.end();
+              stepRequests.push({ method: req.method, url: req.url, status: 204, rawBytes: 0, wireBytes: 0 });
+              return;
+            }
+            if (pathname === '/img/nacos-icon.png' || pathname === '/custom-ctx/next/img/nacos-icon.png') {
+              sendResponse(req, res, 200, 'image/png', TRANSPARENT_PNG, '.png');
+              return;
+            }
+
+            // Handle mock APIs under both / and /custom-ctx/
+            const apiPath = pathname.startsWith('/custom-ctx/v3/')
+              ? pathname.slice('/custom-ctx'.length)
+              : pathname;
+            if (apiPath.startsWith('/v3/')) {
+              const data = mockApiResponse(apiPath);
+              if (data !== null) {
+                sendResponse(req, res, 200, 'application/json; charset=utf-8', Buffer.from(JSON.stringify(data)), '.json');
+                return;
+              }
+              sendResponse(
+                req,
+                res,
+                404,
+                'application/json; charset=utf-8',
+                Buffer.from(JSON.stringify({ code: 404, message: `Unmocked API: ${pathname}` })),
+                '.json'
+              );
+              return;
+            }
+
+            // Static assets under /custom-ctx/next/ and /
+            let relPath;
+            if (pathname === '/custom-ctx/next' || pathname === '/custom-ctx/next/') {
+              relPath = 'index.html';
+            } else if (pathname.startsWith('/custom-ctx/next/')) {
+              relPath = pathname.slice('/custom-ctx/next/'.length);
+            } else if (pathname === '/') {
+              relPath = 'index.html';
+            } else {
+              relPath = pathname.slice(1);
+            }
+
+            const decodedRel = decodeURIComponent(relPath);
+            const candidate = path.resolve(DIST_DIR, decodedRel);
+            if (!candidate.startsWith(DIST_DIR + path.sep) && candidate !== DIST_DIR) {
+              sendResponse(req, res, 403, 'text/plain; charset=utf-8', Buffer.from('Forbidden'), '.txt');
+              return;
+            }
+            if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+              const ext = path.extname(candidate).toLowerCase();
+              const mime = MIME_TYPES[ext] || 'application/octet-stream';
+              sendResponse(req, res, 200, mime, fs.readFileSync(candidate), ext);
+              return;
+            }
+
+            sendResponse(req, res, 404, 'text/plain; charset=utf-8', Buffer.from(`Not found: ${pathname}`), '.txt');
+          });
+
+          async function wd(method, endpoint, body) {
+            const resp = await fetch(`${WD_BASE}${endpoint}`, {
+              method,
+              headers: { 'Content-Type': 'application/json' },
+              body: body !== undefined ? JSON.stringify(body) : undefined,
+            });
+            const data = await resp.json();
+            if (!resp.ok || (data && data.value && data.value.error)) {
+              throw new Error(`WebDriver ${method} ${endpoint} failed (${resp.status}): ${JSON.stringify(data)}`);
+            }
+            return data.value;
+          }
+
+          async function createSession() {
+            const val = await wd('POST', '/session', {
+              capabilities: {
+                alwaysMatch: {
+                  browserName: 'chrome',
+                  'goog:chromeOptions': {
+                    args: [
+                      '--headless',
+                      '--disable-gpu',
+                      '--no-sandbox',
+                      '--disable-dev-shm-usage',
+                      '--disable-extensions',
+                      '--no-first-run',
+                      '--disable-background-networking',
+                      '--disable-sync',
+                      '--window-size=1440,900',
+                      '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost',
+                    ],
+                  },
+                  'goog:loggingPrefs': {
+                    browser: 'ALL',
+                  },
+                },
+              },
+            });
+            return val.sessionId;
+          }
+
+          async function exec(sessionId, script, args = []) {
+            return wd('POST', `/session/${sessionId}/execute/sync`, { script, args });
+          }
+
+          async function waitFor(fn, label, timeoutMs = 30000, intervalMs = 250) {
+            const start = Date.now();
+            let lastErr = null;
+            while (Date.now() - start < timeoutMs) {
+              try {
+                const res = await fn();
+                if (res) return res;
+              } catch (err) {
+                lastErr = err;
+              }
+              await sleep(intervalMs);
+            }
+            throw new Error(`Timed out waiting for ${label} after ${timeoutMs}ms${lastErr ? `: ${lastErr.message}` : ''}`);
+          }
+
+          async function getSevereLogs(sessionId) {
+            let logs;
+            try {
+              logs = await wd('POST', `/session/${sessionId}/se/log`, { type: 'browser' });
+            } catch {
+              logs = await wd('POST', `/session/${sessionId}/log`, { type: 'browser' });
+            }
+            return (logs || []).filter((entry) => entry.level === 'SEVERE');
+          }
+
+          async function getPerfResources(sessionId) {
+            return exec(
+              sessionId,
+              `return performance.getEntriesByType('resource').map(e => ({
+                name: e.name,
+                initiatorType: e.initiatorType,
+                decodedBodySize: e.decodedBodySize || 0,
+                encodedBodySize: e.encodedBodySize || 0,
+                transferSize: e.transferSize || 0
+              }));`
+            );
+          }
+
+          function hasResource(perfList, reqList, needle) {
+            return (
+              perfList.some((r) => r.name.includes(needle)) ||
+              reqList.some((r) => r.url.includes(needle))
+            );
+          }
+
+          function assertNoSevereLogs(logs, label) {
+            assert(logs.length === 0, `${label}: unexpected SEVERE browser logs: ${JSON.stringify(logs)}`);
+          }
+
+          async function verifyPrefix(origin, prefix) {
+            const baseUrl = `${origin}${prefix}`;
+            console.log(`\n========== Verifying prefix: ${baseUrl} ==========`);
+
+            // Fresh session for cold-start #/login
+            const loginSession = await createSession();
+            try {
+              stepRequests = [];
+              await wd('POST', `/session/${loginSession}/url`, { url: `${baseUrl}#/login` });
+
+              await waitFor(
+                () => exec(loginSession, `return document.querySelectorAll('input').length >= 1;`),
+                `${prefix} #/login <input>`
+              );
+              await sleep(1000);
+
+              // Check 1: UA and Object.hasOwn polyfill
+              const envInfo = await exec(loginSession, `
+                return {
+                  ua: navigator.userAgent,
+                  hasOwnType: typeof Object.hasOwn,
+                  hasOwnSource: typeof Object.hasOwn === 'function' ? Function.prototype.toString.call(Object.hasOwn) : ''
+                };
+              `);
+              console.log(`[${prefix}] UA: ${envInfo.ua}`);
+              console.log(`[${prefix}] typeof Object.hasOwn: ${envInfo.hasOwnType}, source: ${envInfo.hasOwnSource}`);
+              assert(envInfo.ua.includes('Chrome/90.'), `Expected Chrome/90. in UA, got ${envInfo.ua}`);
+              assert(envInfo.hasOwnType === 'function', `Expected Object.hasOwn to be function, got ${envInfo.hasOwnType}`);
+              assert(!envInfo.hasOwnSource.includes('[native code]'), `Expected polyfilled Object.hasOwn, got ${envInfo.hasOwnSource}`);
+
+              // Check 2: #/login resources & exact JS bytes
+              const loginPerf = await getPerfResources(loginSession);
+              const loginJsPerf = loginPerf.filter((r) => /\.js(\?|$)/.test(new URL(r.name).pathname));
+              const loginCssPerf = loginPerf.filter((r) => /\.css(\?|$)/.test(new URL(r.name).pathname));
+              const loginJsServer = stepRequests.filter((r) => /\.js(\?|$)/.test(new URL(r.url, origin).pathname));
+
+              const totalDecoded = loginJsPerf.reduce((s, r) => s + r.decodedBodySize, 0);
+              const totalEncoded = loginJsPerf.reduce((s, r) => s + r.encodedBodySize, 0);
+              const totalTransfer = loginJsPerf.reduce((s, r) => s + r.transferSize, 0);
+              const serverRaw = loginJsServer.reduce((s, r) => s + r.rawBytes, 0);
+              const serverWire = loginJsServer.reduce((s, r) => s + r.wireBytes, 0);
+
+              console.log(
+                `[${prefix}] #/login JS (${loginJsPerf.length} perf / ${loginJsServer.length} srv): ` +
+                `decoded=${totalDecoded} B, encoded=${totalEncoded} B, transfer=${totalTransfer} B ` +
+                `(server raw=${serverRaw} B, wire=${serverWire} B)`
+              );
+              for (const r of loginJsPerf) {
+                console.log(`  - ${new URL(r.name).pathname}: decoded=${r.decodedBodySize} encoded=${r.encodedBodySize} transfer=${r.transferSize}`);
+              }
+              for (const forbidden of [
+                'vendor-monaco',
+                'vendor-markdown',
+                'LazyMonaco',
+                'LazyMarkdown',
+                'monaco-setup',
+                'react-markdown',
+                'esm.js',
+                'esm.css',
+                'oxc-runtime',
+              ]) {
+                assert(
+                  !hasResource(loginPerf, stepRequests, forbidden),
+                  `${prefix} #/login unexpectedly loaded ${forbidden}`
+                );
+              }
+              const cssNames = loginCssPerf.map((r) => new URL(r.name).pathname);
+              assert(
+                cssNames.length === 1 && cssNames[0].endsWith('/css/main.css'),
+                `${prefix} #/login expected only css/main.css, got ${JSON.stringify(cssNames)}`
+              );
+              assertNoSevereLogs(await getSevereLogs(loginSession), `${prefix} #/login`);
+              console.log(`[OK] ${prefix} #/login`);
+
+              // Inject authenticated token for remaining checks
+              await exec(
+                loginSession,
+                `localStorage.setItem('token', JSON.stringify({ accessToken: 'mock-token', username: 'nacos', globalAdmin: true }));`
+              );
+
+              // Helper for clean full-reload route navigation keeping localStorage
+              async function navigateFresh(hashRoute) {
+                stepRequests = [];
+                await wd('POST', `/session/${loginSession}/url`, { url: 'about:blank' });
+                await wd('POST', `/session/${loginSession}/url`, { url: `${baseUrl}#/${hashRoute}` });
+              }
+
+              // Check 3: #/agentManagement and #/newAgent
+              for (const route of ['agentManagement', 'newAgent']) {
+                await navigateFresh(route);
+                await waitFor(
+                  async () => {
+                    const ready = await exec(
+                      loginSession,
+                      `return document.body && document.body.innerText.trim().length > 0 && document.querySelectorAll('h1,h2,input,button').length > 0;`
+                    );
+                    if (!ready) return false;
+                    const p = await getPerfResources(loginSession);
+                    return hasResource(p, stepRequests, 'oxc-runtime.js');
+                  },
+                  `${prefix} #/${route} render + oxc-runtime.js`
+                );
+                await sleep(1000);
+                const perf = await getPerfResources(loginSession);
+                assert(hasResource(perf, stepRequests, 'oxc-runtime.js'), `${prefix} #/${route} did not load oxc-runtime.js`);
+                assert(!hasResource(perf, stepRequests, 'vendor-monaco.js'), `${prefix} #/${route} unexpectedly loaded vendor-monaco.js`);
+                assert(!hasResource(perf, stepRequests, 'vendor-monaco.css'), `${prefix} #/${route} unexpectedly loaded vendor-monaco.css`);
+                assert(!hasResource(perf, stepRequests, 'esm.js'), `${prefix} #/${route} unexpectedly loaded esm.js`);
+                assert(!hasResource(perf, stepRequests, 'react-markdown.js'), `${prefix} #/${route} unexpectedly loaded react-markdown.js`);
+                assertNoSevereLogs(await getSevereLogs(loginSession), `${prefix} #/${route}`);
+                console.log(`[OK] ${prefix} #/${route} (oxc-runtime.js loaded, 0 Monaco/Markdown)`);
+              }
+
+              // Check 4: #/newconfig and #/agentspec/new
+              for (const route of ['newconfig', 'agentspec/new']) {
+                await navigateFresh(route);
+                await waitFor(
+                  async () => {
+                    const mounted = await exec(loginSession, `return !!document.querySelector('.monaco-editor');`);
+                    if (!mounted) return false;
+                    const p = await getPerfResources(loginSession);
+                    return (
+                      hasResource(p, stepRequests, 'vendor-monaco.js') &&
+                      hasResource(p, stepRequests, 'vendor-monaco.css') &&
+                      hasResource(p, stepRequests, 'monaco-setup.js') &&
+                      hasResource(p, stepRequests, '.worker-')
+                    );
+                  },
+                  `${prefix} #/${route} Monaco editor + worker`
+                );
+                await sleep(800);
+                const perf = await getPerfResources(loginSession);
+                const workers = [
+                  ...new Set(
+                    [
+                      ...perf.map((r) => r.name),
+                      ...stepRequests.map((r) => r.url),
+                    ].filter((u) => u.includes('.worker-'))
+                  ),
+                ];
+                assertNoSevereLogs(await getSevereLogs(loginSession), `${prefix} #/${route}`);
+                console.log(`[OK] ${prefix} #/${route} (.monaco-editor mounted, workers=${JSON.stringify(workers)})`);
+              }
+
+              // Check 5: #/skill/demo-skill
+              await navigateFresh('skill/demo-skill');
+              await waitFor(
+                () =>
+                  exec(
+                    loginSession,
+                    `const tbl = document.querySelector('.app-markdown table');
+                     if (!tbl) return false;
+                     return tbl.textContent.includes('ColumnA') && tbl.textContent.includes('alpha');`
+                  ),
+                `${prefix} #/skill/demo-skill GFM table`
+              );
+              await sleep(600);
+              const mdText = await exec(loginSession, `return document.querySelector('.app-markdown')?.innerText || '';`);
+              assert(!mdText.includes('name: demo-skill'), `${prefix} #/skill/demo-skill frontmatter leaked: ${mdText}`);
+              assert(!mdText.includes('---'), `${prefix} #/skill/demo-skill frontmatter fence leaked: ${mdText}`);
+              const skillDetailPerf = await getPerfResources(loginSession);
+              assert(hasResource(skillDetailPerf, stepRequests, 'react-markdown.js'), `${prefix} #/skill/demo-skill did not load react-markdown.js`);
+              assert(!hasResource(skillDetailPerf, stepRequests, 'esm.js'), `${prefix} #/skill/demo-skill unexpectedly loaded esm.js`);
+              assertNoSevereLogs(await getSevereLogs(loginSession), `${prefix} #/skill/demo-skill`);
+              console.log(`[OK] ${prefix} #/skill/demo-skill (react-markdown.js loaded, GFM table rendered, frontmatter hidden, esm.js skipped)`);
+
+              // Check 6: #/skill -> Create Skill -> .w-md-editor
+              await navigateFresh('skill');
+              await waitFor(
+                () =>
+                  exec(
+                    loginSession,
+                    `const btns = Array.from(document.querySelectorAll('button'));
+                     return btns.some(b => {
+                       const txt = (b.textContent || '').trim();
+                       return txt.includes('Create Skill') || txt.includes('创建 Skill');
+                     });`
+                  ),
+                `${prefix} #/skill Create Skill button`
+              );
+              const clicked = await exec(
+                loginSession,
+                `const btns = Array.from(document.querySelectorAll('button'));
+                 const target = btns.find(b => {
+                   const txt = (b.textContent || '').trim();
+                   return txt.includes('Create Skill') || txt.includes('创建 Skill');
+                 });
+                 if (target) { target.click(); return true; }
+                 return false;`
+              );
+              assert(clicked, `${prefix} #/skill failed to click Create Skill button`);
+              await waitFor(
+                async () => {
+                  const mounted = await exec(loginSession, `return !!document.querySelector('.w-md-editor');`);
+                  if (!mounted) return false;
+                  const p = await getPerfResources(loginSession);
+                  return hasResource(p, stepRequests, 'esm.js') && hasResource(p, stepRequests, 'esm.css');
+                },
+                `${prefix} #/skill Create Skill .w-md-editor + esm.js/esm.css`
+              );
+              await sleep(600);
+              assertNoSevereLogs(await getSevereLogs(loginSession), `${prefix} #/skill Create Skill`);
+              console.log(`[OK] ${prefix} #/skill Create Skill (.w-md-editor mounted, esm.js + esm.css loaded)`);
+            } finally {
+              await wd('DELETE', `/session/${loginSession}`).catch(() => {});
+            }
+          }
+
+          await new Promise((resolve, reject) => {
+            server.once('error', reject);
+            server.listen(0, '127.0.0.1', resolve);
+          });
+          const { port } = server.address();
+          const origin = `http://127.0.0.1:${port}`;
+          console.log(`Mock server listening at ${origin} serving ${DIST_DIR}`);
+
+          try {
+            await verifyPrefix(origin, '/');
+            await verifyPrefix(origin, '/custom-ctx/next/');
+            assert(
+              badResponses.length === 0,
+              `Server saw HTTP >= 400 responses: ${JSON.stringify(badResponses)}`
+            );
+            console.log('\n[PASS] All Chrome 90 offline E2E checks passed with 0 HTTP >= 400 responses.');
+          } finally {
+            server.close();
+          }
+          EOF
+          node verify-chrome90.mjs ./dist-16238
+
+      - name: Clean up Chrome 90 container
+        if: always()
+        run: |
+          docker logs --tail 50 chrome90 || true
+          docker rm -f chrome90 || true
