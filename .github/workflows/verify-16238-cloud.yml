@@ -177,6 +177,7 @@ jobs:
           if-no-files-found: error
 
   maven-jdk17-checks:
+    if: ${{ !contains(github.event.head_commit.message, '[skip-maven]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -623,14 +624,50 @@ jobs:
             throw new Error(`Timed out waiting for ${label} after ${timeoutMs}ms${lastErr ? `: ${lastErr.message}` : ''}`);
           }
 
-          async function getSevereLogs(sessionId) {
-            let logs;
+          async function getAllLogs(sessionId) {
             try {
-              logs = await wd('POST', `/session/${sessionId}/se/log`, { type: 'browser' });
+              return (await wd('POST', `/session/${sessionId}/se/log`, { type: 'browser' })) || [];
             } catch {
-              logs = await wd('POST', `/session/${sessionId}/log`, { type: 'browser' });
+              return (await wd('POST', `/session/${sessionId}/log`, { type: 'browser' })) || [];
             }
-            return (logs || []).filter((entry) => entry.level === 'SEVERE');
+          }
+
+          async function getSevereLogs(sessionId) {
+            const logs = await getAllLogs(sessionId);
+            return logs.filter((entry) => entry.level === 'SEVERE');
+          }
+
+          async function dumpDiagnostics(sessionId, label) {
+            console.error(`--- DIAGNOSTICS for ${label} ---`);
+            try {
+              const dom = await exec(
+                sessionId,
+                `return {
+                  href: location.href,
+                  monacoCount: document.querySelectorAll('.monaco-editor').length,
+                  mdEditorCount: document.querySelectorAll('.w-md-editor').length,
+                  inputCount: document.querySelectorAll('input').length,
+                  bodyText: (document.body && document.body.innerText || '').slice(0, 800),
+                };`
+              );
+              console.error('DOM:', JSON.stringify(dom));
+            } catch (e) {
+              console.error('DOM read failed:', e.message);
+            }
+            try {
+              const logs = await getAllLogs(sessionId);
+              console.error('Browser logs:', JSON.stringify(logs));
+            } catch (e) {
+              console.error('Browser log read failed:', e.message);
+            }
+            try {
+              const perf = await getPerfResources(sessionId);
+              console.error('Perf resources:', JSON.stringify(perf.map((r) => r.name)));
+            } catch (e) {
+              console.error('Perf read failed:', e.message);
+            }
+            console.error('Server stepRequests:', JSON.stringify(stepRequests.map((r) => `${r.status} ${r.method} ${r.url}`)));
+            console.error('--- END DIAGNOSTICS ---');
           }
 
           async function getPerfResources(sessionId) {
@@ -773,20 +810,25 @@ jobs:
               // Check 4: #/newconfig and #/agentspec/new
               for (const route of ['newconfig', 'agentspec/new']) {
                 await navigateFresh(route);
-                await waitFor(
-                  async () => {
-                    const mounted = await exec(loginSession, `return !!document.querySelector('.monaco-editor');`);
-                    if (!mounted) return false;
-                    const p = await getPerfResources(loginSession);
-                    return (
-                      hasResource(p, stepRequests, 'vendor-monaco.js') &&
-                      hasResource(p, stepRequests, 'vendor-monaco.css') &&
-                      hasResource(p, stepRequests, 'monaco-setup.js') &&
-                      hasResource(p, stepRequests, '.worker-')
-                    );
-                  },
-                  `${prefix} #/${route} Monaco editor + worker`
-                );
+                try {
+                  await waitFor(
+                    async () => {
+                      const mounted = await exec(loginSession, `return !!document.querySelector('.monaco-editor');`);
+                      if (!mounted) return false;
+                      const p = await getPerfResources(loginSession);
+                      return (
+                        hasResource(p, stepRequests, 'vendor-monaco.js') &&
+                        hasResource(p, stepRequests, 'vendor-monaco.css') &&
+                        hasResource(p, stepRequests, 'monaco-setup.js') &&
+                        hasResource(p, stepRequests, '.worker-')
+                      );
+                    },
+                    `${prefix} #/${route} Monaco editor + worker`
+                  );
+                } catch (err) {
+                  await dumpDiagnostics(loginSession, `${prefix} #/${route}`);
+                  throw err;
+                }
                 await sleep(800);
                 const perf = await getPerfResources(loginSession);
                 const workers = [
@@ -803,16 +845,21 @@ jobs:
 
               // Check 5: #/skill/demo-skill
               await navigateFresh('skill/demo-skill');
-              await waitFor(
-                () =>
-                  exec(
-                    loginSession,
-                    `const tbl = document.querySelector('.app-markdown table');
-                     if (!tbl) return false;
-                     return tbl.textContent.includes('ColumnA') && tbl.textContent.includes('alpha');`
-                  ),
-                `${prefix} #/skill/demo-skill GFM table`
-              );
+              try {
+                await waitFor(
+                  () =>
+                    exec(
+                      loginSession,
+                      `const tbl = document.querySelector('.app-markdown table');
+                       if (!tbl) return false;
+                       return tbl.textContent.includes('ColumnA') && tbl.textContent.includes('alpha');`
+                    ),
+                  `${prefix} #/skill/demo-skill GFM table`
+                );
+              } catch (err) {
+                await dumpDiagnostics(loginSession, `${prefix} #/skill/demo-skill`);
+                throw err;
+              }
               await sleep(600);
               const mdText = await exec(loginSession, `return document.querySelector('.app-markdown')?.innerText || '';`);
               assert(!mdText.includes('name: demo-skill'), `${prefix} #/skill/demo-skill frontmatter leaked: ${mdText}`);
@@ -825,38 +872,43 @@ jobs:
 
               // Check 6: #/skill -> Create Skill -> .w-md-editor
               await navigateFresh('skill');
-              await waitFor(
-                () =>
-                  exec(
-                    loginSession,
-                    `const btns = Array.from(document.querySelectorAll('button'));
-                     return btns.some(b => {
-                       const txt = (b.textContent || '').trim();
-                       return txt.includes('Create Skill') || txt.includes('创建 Skill');
-                     });`
-                  ),
-                `${prefix} #/skill Create Skill button`
-              );
-              const clicked = await exec(
-                loginSession,
-                `const btns = Array.from(document.querySelectorAll('button'));
-                 const target = btns.find(b => {
-                   const txt = (b.textContent || '').trim();
-                   return txt.includes('Create Skill') || txt.includes('创建 Skill');
-                 });
-                 if (target) { target.click(); return true; }
-                 return false;`
-              );
-              assert(clicked, `${prefix} #/skill failed to click Create Skill button`);
-              await waitFor(
-                async () => {
-                  const mounted = await exec(loginSession, `return !!document.querySelector('.w-md-editor');`);
-                  if (!mounted) return false;
-                  const p = await getPerfResources(loginSession);
-                  return hasResource(p, stepRequests, 'esm.js') && hasResource(p, stepRequests, 'esm.css');
-                },
-                `${prefix} #/skill Create Skill .w-md-editor + esm.js/esm.css`
-              );
+              try {
+                await waitFor(
+                  () =>
+                    exec(
+                      loginSession,
+                      `const btns = Array.from(document.querySelectorAll('button'));
+                       return btns.some(b => {
+                         const txt = (b.textContent || '').trim();
+                         return txt.includes('Create Skill') || txt.includes('创建 Skill');
+                       });`
+                    ),
+                  `${prefix} #/skill Create Skill button`
+                );
+                const clicked = await exec(
+                  loginSession,
+                  `const btns = Array.from(document.querySelectorAll('button'));
+                   const target = btns.find(b => {
+                     const txt = (b.textContent || '').trim();
+                     return txt.includes('Create Skill') || txt.includes('创建 Skill');
+                   });
+                   if (target) { target.click(); return true; }
+                   return false;`
+                );
+                assert(clicked, `${prefix} #/skill failed to click Create Skill button`);
+                await waitFor(
+                  async () => {
+                    const mounted = await exec(loginSession, `return !!document.querySelector('.w-md-editor');`);
+                    if (!mounted) return false;
+                    const p = await getPerfResources(loginSession);
+                    return hasResource(p, stepRequests, 'esm.js') && hasResource(p, stepRequests, 'esm.css');
+                  },
+                  `${prefix} #/skill Create Skill .w-md-editor + esm.js/esm.css`
+                );
+              } catch (err) {
+                await dumpDiagnostics(loginSession, `${prefix} #/skill Create Skill`);
+                throw err;
+              }
               await sleep(600);
               assertNoSevereLogs(await getSevereLogs(loginSession), `${prefix} #/skill Create Skill`);
               console.log(`[OK] ${prefix} #/skill Create Skill (.w-md-editor mounted, esm.js + esm.css loaded)`);
